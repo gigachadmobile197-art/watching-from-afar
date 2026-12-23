@@ -12,14 +12,13 @@ permissions:
 
 jobs:
   build:
-    name: Build Android APK
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Locate and extract project ZIP
+      - name: Extract Android project
         shell: bash
         run: |
           set -e
@@ -27,22 +26,79 @@ jobs:
           ZIP_FILE=$(find . -maxdepth 1 -type f -iname '*.zip' -print -quit)
 
           if [ -z "$ZIP_FILE" ]; then
-            echo "ERROR: Project ZIP not found"
+            echo "Project ZIP not found"
             exit 1
           fi
 
-          mkdir -p extracted
+          mkdir extracted
           unzip -q "$ZIP_FILE" -d extracted
 
           PROJECT_DIR=$(find extracted -name settings.gradle.kts -printf '%h\n' | head -n 1)
 
           if [ -z "$PROJECT_DIR" ]; then
-            echo "ERROR: Android project not found"
+            echo "Android project not found"
             exit 1
           fi
 
-          echo "Found project: $PROJECT_DIR"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - name: Fix Java and Kotlin version
+        shell: bash
+        run: |
+          set -e
+
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          project = Path(os.environ["GITHUB_WORKSPACE"]) / os.environ["PROJECT_DIR"]
+          file = project / "app" / "build.gradle.kts"
+
+          if not file.exists():
+              raise SystemExit("app/build.gradle.kts not found")
+
+          content = file.read_text()
+
+          if "compileOptions {" not in content:
+              addition = """
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              """
+          else:
+              addition = ""
+
+          if "kotlinOptions {" not in content:
+              addition += """
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+              """
+
+          if addition:
+              start = content.find("android")
+              opening = content.find("{", start)
+              depth = 0
+              closing = -1
+
+              for i in range(opening, len(content)):
+                  if content[i] == "{":
+                      depth += 1
+                  elif content[i] == "}":
+                      depth -= 1
+                      if depth == 0:
+                          closing = i
+                          break
+
+              if closing < 0:
+                  raise SystemExit("Could not locate android block")
+
+              content = content[:closing] + addition + "\n" + content[closing:]
+              file.write_text(content)
+
+          print("Java and Kotlin target set to 17")
+          PY
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -55,15 +111,14 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
 
-      - name: Set up Gradle 8.9
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Build Watching from afar
+      - name: Build APK
         shell: bash
         run: |
-          set -e
           cd "$PROJECT_DIR"
           gradle --no-daemon assembleDebug
 
